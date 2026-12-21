@@ -427,6 +427,11 @@ class BudsService : Service(), BudsConnectionManager.Listener {
             rightActive -> R.drawable.ic_stat_buds_right
             else -> R.drawable.ic_stat_buds
         }
+        val activeLevels = listOfNotNull(
+            st.leftBattery.takeIf { leftActive },
+            st.rightBattery.takeIf { rightActive }
+        )
+        val lowestBudBattery = activeLevels.minOrNull()
         val b = Notification.Builder(this, if (full) CHANNEL_FULL_ID else CHANNEL_ID)
             .setContentTitle("QuickBuds")
             .setContentText("Maintaining connection to earbuds")
@@ -437,18 +442,6 @@ class BudsService : Service(), BudsConnectionManager.Listener {
                 Intent(ACTION_NOTIF_DISMISSED).setPackage(packageName), android.app.PendingIntent.FLAG_IMMUTABLE))
             .setShowWhen(false)
 
-        val st = WidgetStateStore.read(this)
-        val leftActive = st.leftBattery >= 0 && st.leftStatus != 4 && st.leftStatus != 0
-        val rightActive = st.rightBattery >= 0 && st.rightStatus != 4 && st.rightStatus != 0
-        val activeLevels = listOfNotNull(
-            st.leftBattery.takeIf { leftActive },
-            st.rightBattery.takeIf { rightActive }
-        )
-        val lowestBudBattery = activeLevels.minOrNull()
-        val leftActive = st.leftBattery >= 0 && st.leftStatus != 4 && st.leftStatus != 0
-        val rightActive = st.rightBattery >= 0 && st.rightStatus != 4 && st.rightStatus != 0
-        val activeLevels = listOfNotNull(st.leftBattery.takeIf { leftActive }, st.rightBattery.takeIf { rightActive })
-        val lowestBudBattery = activeLevels.minOrNull()
         val levels = intArrayOf(st.leftBattery, st.caseBattery, st.rightBattery)
         val known = levels.any { it >= 0 }
         chipShown = false
