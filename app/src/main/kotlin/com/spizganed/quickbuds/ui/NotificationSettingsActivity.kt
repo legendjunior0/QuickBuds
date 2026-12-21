@@ -37,6 +37,8 @@ class NotificationSettingsActivity : Activity() {
         // The chip is an Android 16 live update: older versions do not get the row.
         if (android.os.Build.VERSION.SDK_INT >= 36)
             rows.add(2, toggle(R.string.settings_live_chip_title, R.string.settings_live_chip_sub, BudsService.PREF_LIVE_CHIP, false))
+        if (android.os.Build.VERSION.SDK_INT >= 36)
+            rows.add(3, toggle(R.string.settings_live_update_only_title, R.string.settings_live_update_only_sub, BudsService.PREF_LIVE_UPDATE_ONLY, false))
         val card = SettingRowFactory.card(this)
         rows.forEach { SettingRowFactory.addRow(card, it) }
         root.addView(card)
