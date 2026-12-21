@@ -418,10 +418,19 @@ class BudsService : Service(), BudsConnectionManager.Listener {
             Intent(this, com.spizganed.quickbuds.ui.MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE)
         val full = fullNotification()
+        val st = WidgetStateStore.read(this)
+        val leftActive = st.leftBattery >= 0 && st.leftStatus != 4 && st.leftStatus != 0
+        val rightActive = st.rightBattery >= 0 && st.rightStatus != 4 && st.rightStatus != 0
+        val notificationIcon = when {
+            leftActive && rightActive -> R.drawable.ic_stat_buds_pair
+            leftActive -> R.drawable.ic_stat_buds_left
+            rightActive -> R.drawable.ic_stat_buds_right
+            else -> R.drawable.ic_stat_buds
+        }
         val b = Notification.Builder(this, if (full) CHANNEL_FULL_ID else CHANNEL_ID)
             .setContentTitle("QuickBuds")
             .setContentText("Maintaining connection to earbuds")
-            .setSmallIcon(R.drawable.ic_stat_buds)
+            .setSmallIcon(notificationIcon)
             .setContentIntent(open)
             .setOngoing(lockNotification())
             .setDeleteIntent(android.app.PendingIntent.getBroadcast(this, 1,
