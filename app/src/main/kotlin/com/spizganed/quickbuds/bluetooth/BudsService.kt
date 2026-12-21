@@ -458,7 +458,7 @@ class BudsService : Service(), BudsConnectionManager.Listener {
                 b.setShortCriticalText(chip)
                 b.extras.putBoolean("android.requestPromotedOngoing", true)
             }
-        } else if (full && st.connected && linkUp() && known) {
+        } else if (full && !liveUpdateOnly() && st.connected && linkUp() && known) {
             val v = android.widget.RemoteViews(packageName, R.layout.notification_battery)
             val rings = intArrayOf(R.id.n_ring_l, R.id.n_ring_c, R.id.n_ring_r)
             val pcts = intArrayOf(R.id.n_pct_l, R.id.n_pct_c, R.id.n_pct_r)
@@ -573,7 +573,7 @@ class BudsService : Service(), BudsConnectionManager.Listener {
 
     /** Settings › Full notification: repost on the other channel at once. */
     private val prefListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == PREF_FULL_NOTIFICATION || key == PREF_LIVE_CHIP || key == PREF_LOCK_NOTIFICATION) { shownLevels = null; updateNotification() }
+        if (key == PREF_FULL_NOTIFICATION || key == PREF_LIVE_CHIP || key == PREF_LIVE_UPDATE_ONLY || key == PREF_LOCK_NOTIFICATION) { shownLevels = null; updateNotification() }
         // The notification's buttons changed (Settings › Notifications › Notification buttons).
         else if (key == "notificationButtons" || key == PREF_SHORT_BUTTONS) updateNotification()
     }
@@ -900,6 +900,7 @@ class BudsService : Service(), BudsConnectionManager.Listener {
         /** Settings › Full notification. On by default. */
         const val PREF_FULL_NOTIFICATION = "fullNotification"
         const val PREF_LIVE_CHIP = "liveChip"
+        const val PREF_LIVE_UPDATE_ONLY = "liveUpdateOnly"
         const val PREF_LOCK_NOTIFICATION = "lockNotification"
         /** Settings › Short button labels. Off by default. */
         const val PREF_SHORT_BUTTONS = "shortButtons"
