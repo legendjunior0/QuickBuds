@@ -414,6 +414,8 @@
     <string name="settings_full_notif_sub">Shows the levels. Off: a small notification without a status bar icon</string>
     <string name="settings_live_chip_title">Status chip</string>
     <string name="settings_live_chip_sub">Shows the levels of the buds you wear in the status bar. Needs Android 16. Off: battery rings in the notification</string>
+    <string name="settings_live_update_only_title">Live Update only</string>
+    <string name="settings_live_update_only_sub">Hide the regular battery notification and use the Live Update when available. Android still requires a minimal service notification.</string>
     <string name="settings_lock_notif_title">Lock the notification</string>
     <string name="settings_lock_notif_sub">The notification cannot be swiped away. Off: it can be swiped away</string>
     <string name="settings_short_buttons_title">Short button labels</string>
