@@ -427,32 +427,35 @@ class BudsService : Service(), BudsConnectionManager.Listener {
             .setDeleteIntent(android.app.PendingIntent.getBroadcast(this, 1,
                 Intent(ACTION_NOTIF_DISMISSED).setPackage(packageName), android.app.PendingIntent.FLAG_IMMUTABLE))
             .setShowWhen(false)
+
         val st = WidgetStateStore.read(this)
+        val leftActive = st.leftBattery >= 0 && st.leftStatus != 4 && st.leftStatus != 0
+        val rightActive = st.rightBattery >= 0 && st.rightStatus != 4 && st.rightStatus != 0
+        val activeLevels = listOfNotNull(
+            st.leftBattery.takeIf { leftActive },
+            st.rightBattery.takeIf { rightActive }
+        )
+        val lowestBudBattery = activeLevels.minOrNull()
         val levels = intArrayOf(st.leftBattery, st.caseBattery, st.rightBattery)
         val known = levels.any { it >= 0 }
         chipShown = false
+
         if (android.os.Build.VERSION.SDK_INT >= 36 && liveChip() && (goodbye || (st.connected && linkUp()))) {
-            // Live update (Android 16+): a promoted notification needs a standard style, so no rings. The chip shows chipText.
-            // "– –" while the levels are not read yet (connect) and for 1 s after a disconnect.
-            if (known && !goodbye) {
-                val neck = com.spizganed.quickbuds.protocol.ModelCatalog.profile(this).oneButton
-                val names = intArrayOf(if (neck) R.string.problem_cat_battery else R.string.status_left, R.string.status_case, R.string.status_right)
-                val text = (if (neck) listOf(0) else (0..2).toList()).filter { levels[it] >= 0 }.joinToString("  ") { "${getString(names[it])} ${levels[it]}%" }
+            if (lowestBudBattery != null && !goodbye) {
+                val text = "${lowestBudBattery}%"
                 b.setStyle(Notification.BigTextStyle().bigText(text)).setContentText(text)
             }
             b.setOngoing(true)
-            val chip = if (known && !goodbye) chipText(st) else "– –"
+            val chip = if (known && !goodbye) chipText(st) else "–"
             if (chip != null) {
                 chipShown = !goodbye
                 b.setShortCriticalText(chip)
-                // Notification.Builder.setRequestPromotedOngoing is missing on Android 16.0; the extra is the same flag.
                 b.extras.putBoolean("android.requestPromotedOngoing", true)
             }
-        } else if (full && st.connected && linkUp() && levels.any { it >= 0 }) {
+        } else if (full && st.connected && linkUp() && known) {
             val v = android.widget.RemoteViews(packageName, R.layout.notification_battery)
             val rings = intArrayOf(R.id.n_ring_l, R.id.n_ring_c, R.id.n_ring_r)
             val pcts = intArrayOf(R.id.n_pct_l, R.id.n_pct_c, R.id.n_pct_r)
-            // A neckband: one ring with its own glyph and the left level, no wear state (report 223).
             val neck = com.spizganed.quickbuds.protocol.ModelCatalog.profile(this).oneButton
             val names = intArrayOf(if (neck) R.string.problem_cat_battery else R.string.status_left, R.string.status_case, R.string.status_right)
             val statuses = if (neck) intArrayOf(-1, -1, -1) else intArrayOf(st.leftStatus, -1, st.rightStatus)
@@ -506,15 +509,13 @@ class BudsService : Service(), BudsConnectionManager.Listener {
         }
     }
 
-    /**
-     * The status bar chip text, 7 characters at most: the levels of the buds outside the case, left then right
-     * ("82 80", "100 100" at most, one number with one bud out). Null when no bud is out: no chip.
-     */
+    /** Lowest battery of the buds currently outside the case, for a compact status chip. */
     private fun chipText(st: WidgetStateStore.State): String? {
-        // Status 4 = in the case, 0 = in the case and asleep (a closed lid).
-        fun shown(level: Int, status: Int) = level.takeIf { it >= 0 && status != 4 && status != 0 }
-        return listOfNotNull(shown(st.leftBattery, st.leftStatus), shown(st.rightBattery, st.rightStatus))
-            .takeIf { it.isNotEmpty() }?.joinToString(" ")
+        val active = listOf(
+            st.leftBattery.takeIf { it >= 0 && st.leftStatus != 4 && st.leftStatus != 0 },
+            st.rightBattery.takeIf { it >= 0 && st.rightStatus != 4 && st.rightStatus != 0 }
+        ).filterNotNull()
+        return active.minOrNull()?.toString()
     }
 
     /** Reposts the notification when the shown levels or the connection changed. */
