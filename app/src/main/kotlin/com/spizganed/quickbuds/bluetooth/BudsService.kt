@@ -568,6 +568,9 @@ class BudsService : Service(), BudsConnectionManager.Listener {
     private fun fullNotification() =
         getSharedPreferences(ThemeRes.PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_FULL_NOTIFICATION, true)
 
+    private fun liveUpdateOnly() =
+        getSharedPreferences(ThemeRes.PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_LIVE_UPDATE_ONLY, false)
+
     /** A noise mode or low latency change (a widget tap, the buds, the app) relabels the notification's buttons. */
     private val stateListener: (WidgetStateStore.State) -> Unit = { handler.post { updateNotification() } }
 
