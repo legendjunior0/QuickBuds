@@ -436,6 +436,10 @@ class BudsService : Service(), BudsConnectionManager.Listener {
             st.rightBattery.takeIf { rightActive }
         )
         val lowestBudBattery = activeLevels.minOrNull()
+        val leftActive = st.leftBattery >= 0 && st.leftStatus != 4 && st.leftStatus != 0
+        val rightActive = st.rightBattery >= 0 && st.rightStatus != 4 && st.rightStatus != 0
+        val activeLevels = listOfNotNull(st.leftBattery.takeIf { leftActive }, st.rightBattery.takeIf { rightActive })
+        val lowestBudBattery = activeLevels.minOrNull()
         val levels = intArrayOf(st.leftBattery, st.caseBattery, st.rightBattery)
         val known = levels.any { it >= 0 }
         chipShown = false
@@ -510,6 +514,466 @@ class BudsService : Service(), BudsConnectionManager.Listener {
     }
 
     /** Lowest battery of the buds currently outside the case, for a compact status chip. */
+    private fun chipText(st: WidgetStateStore.State): String? {
+        val active = listOf(
+            st.leftBattery.takeIf { it >= 0 && st.leftStatus != 4 && st.leftStatus != 0 },
+            st.rightBattery.takeIf { it >= 0 && st.rightStatus != 4 && st.rightStatus != 0 }
+        ).filterNotNull()
+        return active.minOrNull()?.toString()
+    }
+
+    /** Reposts the notification when the shown levels or the connection changed. */
+    private fun updateNotification() {
+        val st = WidgetStateStore.read(this)
+        // The buttons' state too: a mode or switch change relabels them.
+        val buttons = WidgetSettings.notificationButtons(this).let { keys ->
+            if (keys.isEmpty()) "" else "$keys ${st.shownAnc} ${st.gameMode} " + WidgetSettings.FEATURE_BUTTONS.values.map { WidgetSettings.featureOn(this, it) }
+        }
+        val key = "$goodbye ${linkUp()} ${st.connected} ${st.leftBattery} ${st.caseBattery} ${st.rightBattery} ${st.leftStatus} ${st.rightStatus} $buttons"
+        if (key == shownLevels) return
+        shownLevels = key
+        try {
+            getSystemService(NotificationManager::class.java).notify(1, buildNotification())
+        } catch (e: Exception) {
+            statusLog("[SVC] notification update failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Two channels: the small one (minimum importance, folded, no status bar icon) and the full one
+     * (low importance, open, with the battery rings). [PREF_FULL_NOTIFICATION] picks one.
+     */
+    private fun createChannels() {
+        fun channel(id: String, name: String, importance: Int) = NotificationChannel(id, name, importance).apply {
+            setShowBadge(false)
+            enableLights(false)
+            enableVibration(false)
+            setSound(null, null)
+            description = "Keeps the connection to your earbuds alive"
+        }
+        getSystemService(NotificationManager::class.java).createNotificationChannels(listOf(
+            channel(CHANNEL_ID, "Buds Connection", NotificationManager.IMPORTANCE_MIN),
+            channel(CHANNEL_FULL_ID, "Battery", NotificationManager.IMPORTANCE_LOW)))
+    }
+
+    /** The status bar chip (Android 16+ live update): the setting is on and the system lets the app post promoted notifications. */
+    private fun liveChip(): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 36 || !fullNotification()) return false
+        if (!getSharedPreferences(ThemeRes.PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_LIVE_CHIP, false)) return false
+        return getSystemService(NotificationManager::class.java).canPostPromotedNotifications()
+    }
+
+    private fun fullNotification() =
+        getSharedPreferences(ThemeRes.PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_FULL_NOTIFICATION, true)
+
+    /** A noise mode or low latency change (a widget tap, the buds, the app) relabels the notification's buttons. */
+    private val stateListener: (WidgetStateStore.State) -> Unit = { handler.post { updateNotification() } }
+
+    /** Settings › Full notification: repost on the other channel at once. */
+    private val prefListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == PREF_FULL_NOTIFICATION || key == PREF_LIVE_CHIP || key == PREF_LOCK_NOTIFICATION) { shownLevels = null; updateNotification() }
+        // The notification's buttons changed (Settings › Notifications › Notification buttons).
+        else if (key == "notificationButtons" || key == PREF_SHORT_BUTTONS) updateNotification()
+    }
+
+    /** Settings › Lock the notification: the user cannot swipe the service notification away (issue 36). */
+    private fun lockNotification() =
+        getSharedPreferences(ThemeRes.PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_LOCK_NOTIFICATION, false)
+
+    private fun startForegroundService(): Boolean {
+        createChannels()
+        val notification = buildNotification()
+        // Android 12+ refuses this when the app is in the background (report: realme RMX3890, Android 15). Stop instead of crashing.
+        return try {
+            startForeground(1, notification)
+            true
+        } catch (e: IllegalStateException) {
+            statusLog("[SVC] startForeground refused: ${e.javaClass.simpleName}")
+            stopSelf()
+            false
+        } catch (e: SecurityException) {
+            // A phone without the permission stops here.
+            statusLog("[SVC] startForeground refused: ${e.javaClass.simpleName}")
+            stopSelf()
+            false
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder {
+        statusLog("[SVC] onBind")
+        bindCount++
+        return binder
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        bindCount = (bindCount - 1).coerceAtLeast(0)
+        if (bindCount == 0) scheduleIdleCheck(IDLE_MS)
+        // True: a screen that binds again while the service runs gets onRebind. With false, Android hands out the
+        // cached binder with no call, and bindCount stays 0 while a screen is open.
+        return true
+    }
+
+    override fun onRebind(intent: Intent?) {
+        statusLog("[SVC] onRebind")
+        bindCount++
+    }
+
+    override fun onDestroy() {
+        statusLog("[SVC] onDestroy")
+        handler.removeCallbacksAndMessages(null)
+        dismissConnectPopup()
+        gameEq.stop()
+        // Close the RFCOMM link with the service: with the background service switched off,
+        // leaving the app stops the service, and a live socket must not outlive it.
+        try { manager?.close() } catch (e: Exception) { PacketLogger.error("service stop disconnect", e) }
+        try { manager?.removeListener(this) } catch (_: Exception) {}
+        try { unregisterReceiver(widgetCommandReceiver) } catch (_: Exception) {}
+        try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
+        try { unregisterReceiver(bluetoothStateReceiver) } catch (_: Exception) {}
+        getSharedPreferences(ThemeRes.PREFS_NAME, MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(prefListener)
+        WidgetStateStore.removeListener(stateListener)
+        super.onDestroy()
+    }
+
+    private var connectPopup: ConnectPopup? = null
+    private var connectPopupShown = false
+
+    private fun maybeShowConnectPopup() {
+        if (connectPopupShown) return
+        if (shouldSleep()) return
+        if (!linkUp()) return
+        connectPopupShown = true
+        val prefs = getSharedPreferences(ThemeRes.PREFS_NAME, MODE_PRIVATE)
+        if (!prefs.getBoolean(SettingsActivity.KEY_CONNECT_POPUP, false)) return
+        if (!Settings.canDrawOverlays(this)) return
+        if (QuickBudsApp.mainForeground) return
+        val st = WidgetStateStore.read(this)
+        val name = ModelCatalog.current(this)?.name
+            ?: Soundcore.name(this)
+            ?: prefs.getString(ModelCatalog.KEY_DEVICE_NAME, null)
+            ?: getString(R.string.app_name)
+        val popup = connectPopup ?: ConnectPopup(this).also { connectPopup = it }
+        popup.show(
+            name,
+            st.leftBattery.takeIf { it >= 0 },
+            st.caseBattery.takeIf { it >= 0 },
+            st.rightBattery.takeIf { it >= 0 }
+        )
+    }
+
+    private fun dismissConnectPopup() {
+        connectPopup?.dismiss()
+        connectPopup = null
+    }
+
+    /** A Test my earbuds run cut off earlier left settings changed: this link sets them back. */
+    override fun onReady() {
+        manager?.let { com.spizganed.quickbuds.ui.ModelTestRestore.start(this, it) }
+        val cmd = pendingWidgetCommand ?: return
+        pendingWidgetCommand = null
+        handler.removeCallbacks(clearPendingWidgetCommand)
+        executeWidgetCommand(cmd)
+        if (shouldSleep()) scheduleLockSleep()
+    }
+
+    override fun onConnected(connected: Boolean) {
+        if (connected) sleepDisconnect = false
+        // A restore in progress ends; the next ready link starts it again.
+        if (!connected) com.spizganed.quickbuds.ui.ModelTestRestore.linkLost(this)
+        // Our own sleep, not a lost link: the widget keeps showing the connected state and the last levels until the unlock reconnects.
+        val fromSleep = !connected && (asleep || sleepDisconnect)
+        if (!connected) sleepDisconnect = false
+        if (fromSleep) { svcLog("[SVC] Sleep: widget state kept"); dismissConnectPopup(); updateNotification(); return }
+        val st = WidgetStateStore.read(this)
+        val before = st.copy()
+        st.connected = connected
+        if (connected) AncWidgetProvider.setConnecting(this, false)
+        if (connected) {
+            statusLog("[SVC] Connected")
+            st.caseLidClosed = false
+            st.leftDocked = false
+            st.rightDocked = false
+            // The wear state of the last link is old. The wear query or the next wear event sets it again (reports 211, 212).
+            st.leftStatus = -1; st.leftInBox = false
+            st.rightStatus = -1; st.rightInBox = false
+        } else {
+            connectPopupShown = false
+            dismissConnectPopup()
+            statusLog("[SVC] Disconnected")
+            st.ancPending = null
+            st.leftBattery = -1
+            st.caseBattery = -1
+            st.rightBattery = -1
+            // Socket died with a bud in the case (4 = docked, 0 = docked & asleep)
+            // => lid closed. Freeze the docked set so those icons stay hidden.
+            if (st.leftStatus == 4 || st.rightStatus == 4 ||
+                st.leftStatus == 0 || st.rightStatus == 0) {
+                st.caseLidClosed = true
+                st.leftDocked = (st.leftStatus == 4 || st.leftStatus == 0)
+                st.rightDocked = (st.rightStatus == 4 || st.rightStatus == 0)
+            }
+        }
+        WidgetStateStore.write(this, st)
+        goodbye = false
+        if (!connected && before.connected && chipShown && liveChip()) {
+            goodbye = true
+            handler.postDelayed({ goodbye = false; updateNotification() }, 1000)
+        }
+        if (before.connected != connected) AncWidgetProvider.animate(this, connected, before.takeIf { it.connected })
+        else AncWidgetProvider.refreshAll(this)
+        gameEq.update()
+        updateNotification()
+        if (connected) {
+            handler.removeCallbacks(idleCheck)
+            maybeShowConnectPopup()
+        } else {
+            scheduleIdleCheck(IDLE_MS)
+        }
+    }
+
+    override fun onBattery(
+        left: Int?, case: Int?, right: Int?,
+        chargingLeft: Boolean, chargingCase: Boolean, chargingRight: Boolean
+    ) {
+        svcLog("[SVC] Battery: L=$left C=$case R=$right " +
+                "(chg: $chargingLeft/$chargingCase/$chargingRight)")
+        val clear = clearMissingBattery(this)
+        WidgetStateStore.update(this) { st ->
+            if (left != null || clear) st.leftBattery = left ?: -1
+            if (case != null || clear) st.caseBattery = case ?: -1
+            if (right != null || clear) st.rightBattery = right ?: -1
+        }
+        if (!connectPopupShown) {
+            maybeShowConnectPopup()
+        } else if (connectPopup?.isShowing == true) {
+            val st = WidgetStateStore.read(this)
+            connectPopup?.updateBattery(
+                st.leftBattery.takeIf { it >= 0 },
+                st.caseBattery.takeIf { it >= 0 },
+                st.rightBattery.takeIf { it >= 0 }
+            )
+        }
+        updateNotification()
+        checkLowBattery(left, right, chargingLeft, chargingRight)
+    }
+
+    private val lowBattery = LowBatteryWarner()
+
+    /** Settings › Notifications › Low battery warning. Every brand reports its levels through [onBattery], so this one place covers them all. */
+    private fun checkLowBattery(left: Int?, right: Int?, chargingLeft: Boolean, chargingRight: Boolean) {
+        if (!LowBatteryAlert.enabled(this)) { lowBattery.reset(); return }
+        lowBattery.update(left, right, chargingLeft, chargingRight, LowBatteryAlert.budsAt(this))?.let {
+            svcLog("[SVC] Low battery warning: $it %")
+            LowBatteryAlert.warn(this, it)
+        }
+    }
+
+    override fun onWearState(leftRaw: Int, rightRaw: Int, caseSt: Int) {
+        val firstWorn = (isWorn(leftRaw) || isWorn(rightRaw)) && !ModelCatalog.wearSensorSeen(this)
+        if (firstWorn) ModelCatalog.markWearSensorSeen(this)
+        // No "in ear" seen yet: "out" may only mean the model has no sensor, so it counts as in the ear (the fit test and the like need that).
+        val blind = !ModelCatalog.wearSensorSeen(this)
+        val left = if (blind && (leftRaw == 1 || leftRaw == 5)) 3 else leftRaw
+        val right = if (blind && (rightRaw == 1 || rightRaw == 5)) 3 else rightRaw
+        val st = WidgetStateStore.read(this)
+        val wasWorn = isWorn(st.leftStatus) || isWorn(st.rightStatus)
+        var changed = false
+        if (left >= 0 && st.leftStatus != left) {
+            st.leftStatus = left
+            st.leftInBox = (left == 4)
+            changed = true
+        }
+        if (right >= 0 && st.rightStatus != right) {
+            st.rightStatus = right
+            st.rightInBox = (right == 4)
+            changed = true
+        }
+        if (changed || firstWorn) {
+            statusLog("[SVC] Wear state: L=$left R=$right case=$caseSt")
+            WidgetStateStore.update(this) { it.leftStatus = st.leftStatus; it.leftInBox = st.leftInBox; it.rightStatus = st.rightStatus; it.rightInBox = st.rightInBox }
+            updateNotification()
+        }
+        if (wasWorn && !isWorn(st.leftStatus) && !isWorn(st.rightStatus)) smartPause()
+    }
+
+    private fun isWorn(st: Int) = com.spizganed.quickbuds.ui.ModelTestAuto.inEar(st)
+
+    /**
+     * Smart auto-pause (our own, not the firmware's): pause when the LAST bud leaves an ear.
+     * One bud out keeps playing, and nothing ever auto-plays. Off unless enabled on the wear screen.
+     */
+    private fun smartPause() {
+        if (!getSharedPreferences(ThemeRes.PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_SMART_PAUSE, false)) return
+        val audio = getSystemService(AUDIO_SERVICE) as AudioManager
+        if (!audio.isMusicActive) return
+        statusLog("[SVC] Smart pause: both buds out")
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+    }
+
+    /**
+     * Game mode changed ON THE BUDS (0x0204 subType 0x05).
+     *
+     * This fires for our own game-mode write AND for the user's buds gesture, so it is
+     * the authoritative state. Persisting it here is all that is needed to refresh
+     * BOTH UIs: the widget renders from this store, and MainActivity re-renders via
+     * its WidgetStateStore listener — no view code has to know about this event.
+     */
+    override fun onGameModeState(on: Boolean) {
+        if (WidgetStateStore.read(this).gameMode == on) return
+        statusLog("[SVC] Game mode (from buds): ${if (on) "ON" else "OFF"}")
+        WidgetStateStore.update(this) { it.gameMode = on }
+    }
+
+    /**
+     * ANC mode changed ON THE BUDS (0x0204 subType 0x03).
+     *
+     * Same contract as onGameModeState above: persist, then let the store listener
+     * repaint both surfaces. Nothing here touches views directly.
+     *
+     * The equality check is what makes OUR OWN command's echo a no-op, so a gesture
+     * and a tap cannot fight each other over the last write.
+     */
+    /** The widget buttons' feature values last drawn; a `0x810D` reply repaints only when one changed. */
+    private var widgetFeatures: List<Int?>? = null
+
+    override fun onFeatureStates(states: Map<Int, Int>) {
+        gameEq.update()
+        // The Quick Settings tiles show more switches than the widget, so they repaint on every answer.
+        com.spizganed.quickbuds.widget.LiveTileService.refresh(this)
+        val now = WidgetSettings.FEATURE_BUTTONS.values.map { states[it] }
+        if (now == widgetFeatures) return
+        widgetFeatures = now
+        AncWidgetProvider.refreshAll(this)
+        updateNotification()
+    }
+
+    override fun onAncModeState(mode: String) {
+        val prefs = getSharedPreferences(ThemeRes.PREFS_NAME, MODE_PRIVATE)
+        val anc = AncModes.of(this)
+        val normalized = if (mode == "ANC" && !anc.supports("ANC") && anc.supports("ANC-Medium")) "ANC-Medium" else mode
+        var overriding = false
+        if (prefs.getBoolean(PREF_ANC_CONNECT_PENDING, false)) {
+            setAncConnectPending(this, false)
+            val setting = prefs.getString(com.spizganed.quickbuds.ui.SettingsActivity.KEY_ANC_ON_CONNECT, "") ?: ""
+            val target = when (setting) {
+                "" -> null
+                "last" -> prefs.getString(com.spizganed.quickbuds.ui.SettingsActivity.KEY_LAST_ANC_MODE, null)
+                else -> setting
+            }
+            if (target != null && target != normalized && anc.supports(target)) {
+                overriding = true
+                statusLog("[SVC] ANC on connect: $normalized -> $target")
+                manager?.sendAnc(target)
+            }
+        }
+        if (!overriding) {
+            prefs.edit().putString(com.spizganed.quickbuds.ui.SettingsActivity.KEY_LAST_ANC_MODE, normalized).apply()
+        }
+        if (WidgetStateStore.read(this).ancMode == normalized) return
+        statusLog("[SVC] ANC mode (from buds): $normalized")
+        WidgetStateStore.update(this) { it.ancMode = normalized }
+    }
+
+    /** The pick the buds have not settled. Display only: the last-mode save and "on connect" read [onAncModeState]. */
+    override fun onAncPending(mode: String?) {
+        val anc = AncModes.of(this)
+        val normalized = mode?.let { if (it == "ANC" && !anc.supports("ANC") && anc.supports("ANC-Medium")) "ANC-Medium" else it }
+        if (WidgetStateStore.read(this).ancPending == normalized) return
+        WidgetStateStore.update(this) { it.ancPending = normalized }
+    }
+
+    companion object {
+        /** True from the buds' Bluetooth connect (ACL) until the first noise mode report: "ANC mode on connect" is due. */
+        private const val PREF_ANC_CONNECT_PENDING = "ancConnectPending"
+
+        fun setAncConnectPending(context: Context, on: Boolean) {
+            context.getSharedPreferences(ThemeRes.PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(PREF_ANC_CONNECT_PENDING, on).apply()
+        }
+
+        /** The service notification's channel. */
+        private const val CHANNEL_ID = "QuickBuds_Service"
+        /** The full notification's channel: open in the shade, with the battery rings. */
+        private const val CHANNEL_FULL_ID = "QuickBuds_Battery"
+        /** Settings › Full notification. On by default. */
+        const val PREF_FULL_NOTIFICATION = "fullNotification"
+        const val PREF_LIVE_CHIP = "liveChip"
+        const val PREF_LOCK_NOTIFICATION = "lockNotification"
+        /** Settings › Short button labels. Off by default. */
+        const val PREF_SHORT_BUTTONS = "shortButtons"
+        const val ACTION_FORCE_CONNECT = "com.spizganed.quickbuds.FORCE_CONNECT"
+        /** On FORCE_CONNECT: true when the user asked (pill), so phone audio is brought up too. */
+        const val EXTRA_WITH_AUDIO = "with_audio"
+        /**
+         * On FORCE_CONNECT: true when the user asked (Connect button, widget tap, Dev tools). Only
+         * that connect shows the try toasts; an automatic connect is silent.
+         */
+        const val EXTRA_USER_CONNECT = "user_connect"
+        /** On FORCE_CONNECT from [KeepAliveReceiver]: Android reported the buds' ACL or audio link. */
+        const val EXTRA_FROM_LINK = "from_link"
+        const val ACTION_FORCE_DISCONNECT = "com.spizganed.quickbuds.FORCE_DISCONNECT"
+        const val ACTION_WIDGET_COMMAND = "com.spizganed.quickbuds.WIDGET_COMMAND"
+        const val ACTION_NOTIF_DISMISSED = "com.spizganed.quickbuds.NOTIF_DISMISSED"
+        const val EXTRA_WIDGET_ACTION = "widget_action"
+        const val EXTRA_WIDGET_ANC_MODE = "widget_anc_mode"
+        const val EXTRA_WIDGET_GAME_MODE = "widget_game_mode"
+        /** FEATURE: the `0x0403` switch id and the value to write. */
+        const val EXTRA_WIDGET_FEATURE = "widget_feature"
+        const val EXTRA_WIDGET_FEATURE_ON = "widget_feature_on"
+
+        /** Earbud controls: change one gesture binding. See GestureActivity.writeToBuds(). */
+        const val ACTION_SET_GESTURE = "com.spizganed.quickbuds.SET_GESTURE"
+        const val EXTRA_GESTURE_DEVICE = "gesture_device"
+        const val EXTRA_GESTURE_ACTION = "gesture_action"
+        const val EXTRA_GESTURE_FUNCTION = "gesture_function"
+
+        /** The hold's ANC-cycle membership. See BudsConnectionManager.sendHoldAncModes(). */
+        const val ACTION_SET_HOLD_MODES = "com.spizganed.quickbuds.SET_HOLD_MODES"
+        const val EXTRA_HOLD_MASK = "hold_mask"
+        const val EXTRA_HOLD_TYPE = "hold_type"
+
+        /** On-call gestures (`btn 0x06`). See BudsConnectionManager.sendOnCall(). */
+        const val ACTION_SET_ON_CALL = "com.spizganed.quickbuds.SET_ON_CALL"
+        const val ACTION_FIND_BUDS = "com.spizganed.quickbuds.FIND_BUDS"
+        /** The model list changed the model ([BudsConnectionManager.modelPicked]). */
+        const val ACTION_MODEL_PICKED = "com.spizganed.quickbuds.MODEL_PICKED"
+        const val ACTION_GAME_EQ_UPDATE = "com.spizganed.quickbuds.GAME_EQ_UPDATE"
+        const val PREF_SMART_PAUSE = "smart_auto_pause"
+
+        /** Delay for a FORCE_CONNECT, in ms (the ACL fallback in KeepAliveReceiver). */
+        const val EXTRA_DELAY_MS = "delay_ms"
+
+        /**
+         * Settings › Background service (default on). Off: the service runs only while the app is
+         * open, nothing starts it from Bluetooth events, and the widget only works with the app open.
+         */
+        const val PREF_BACKGROUND = "backgroundService"
+
+        /** The link gets this long to come up before an idle service stops. */
+        private const val IDLE_MS = 60_000L
+        /** Bluetooth off: nothing can connect, so the service stops soon. */
+        private const val BT_OFF_MS = 3_000L
+        /** A tile/widget tap while disconnected expires if the link does not come up in time. */
+        private const val PENDING_CMD_MS = 12_000L
+        /** How long the link stays up after a lock-screen tile/widget tap before sleeping again. */
+        private const val LOCK_WAKE_MS = 15_000L
+
+        fun backgroundAllowed(c: Context) =
+            c.getSharedPreferences(ThemeRes.PREFS_NAME, Context.MODE_PRIVATE).getBoolean(PREF_BACKGROUND, true)
+
+        /**
+         * Settings › Hide old battery levels (default off). On: each battery report replaces all three
+         * levels, so a part it leaves out (the case after the lid closes) shows blank instead of its last level.
+         */
+        const val PREF_CLEAR_BATTERY = "clearMissingBattery"
+
+        fun clearMissingBattery(c: Context) =
+            c.getSharedPreferences(ThemeRes.PREFS_NAME, Context.MODE_PRIVATE).getBoolean(PREF_CLEAR_BATTERY, false)
+        const val EXTRA_FIND_ON = "find_on"
+        const val EXTRA_ON_CALL_ROW = "on_call_row"   // OnCallGesture.serviceRow
+        const val EXTRA_ON_CALL_ENABLED = "on_call_enabled"
+    }
+}    /** Lowest battery of the buds currently outside the case, for a compact status chip. */
     private fun chipText(st: WidgetStateStore.State): String? {
         val active = listOf(
             st.leftBattery.takeIf { it >= 0 && st.leftStatus != 4 && st.leftStatus != 0 },
