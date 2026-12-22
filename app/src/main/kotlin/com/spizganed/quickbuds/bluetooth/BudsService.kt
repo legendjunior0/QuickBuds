@@ -979,3 +979,4 @@ class BudsService : Service(), BudsConnectionManager.Listener {
         const val EXTRA_ON_CALL_ROW = "on_call_row"   // OnCallGesture.serviceRow
         const val EXTRA_ON_CALL_ENABLED = "on_call_enabled"
     }
+}
