@@ -51,7 +51,13 @@ jobs:
         run: |
           version=$(sed -n 's/.*versionName = "\(.*\)"/\1/p' app/build.gradle.kts)
           mkdir -p out
-          cp app/build/outputs/apk/release/app-release.apk "out/QuickBuds-${version}.apk"
+          apk=$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' -print -quit)
+          if [ -z "$apk" ]; then
+            echo "No release APK found. Contents of release output directory:"
+            find app/build/outputs/apk/release -maxdepth 2 -type f -print || true
+            exit 1
+          fi
+          cp "$apk" "out/QuickBuds-${version}.apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
